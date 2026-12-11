@@ -234,6 +234,25 @@ h2 { margin-bottom: 0; font-size: 25px; font-weight: 850; line-height: 1; }
   cursor: pointer;
 }
 .copy-button:disabled { opacity: .55; cursor: not-allowed; }
+.lineup-text-import { display: grid; gap: 9px; margin: 14px 0; padding: 14px; border: 1px solid var(--line); border-radius: 4px; background: #fff; }
+.lineup-text-import h3 { margin: 0; font-size: 15px; }
+.lineup-text-import p { margin: 0; color: #737d75; font-size: 10px; line-height: 1.5; }
+.lineup-text-import label { color: #616775; font-size: 10px; font-weight: 700; }
+.lineup-text-import textarea {
+  width: 100%;
+  min-height: 130px;
+  padding: 9px;
+  border: 1px solid #d5ddd4;
+  border-radius: 3px;
+  background: var(--paper);
+  color: var(--ink);
+  font: 12px/1.5 "SFMono-Regular", Consolas, monospace;
+  resize: vertical;
+}
+.lineup-import-actions { display: flex; gap: 8px; }
+.lineup-import-actions .shuffle-button { flex: 1; min-height: 38px; }
+.lineup-import-message { margin: 10px 0; color: #285d72; font-size: 10px; }
+.lineup-import-message[role="alert"] { color: #a3332d; }
 .edit-button {
   padding: 8px 10px;
   border: 1px solid #ccd5cc;

@@ -43,6 +43,12 @@ type LineupOption = {
   playerNames?: Record<string, string>
 }
 
+type ParsedTextLineup = {
+  goalieName: string
+  pairs: Array<[string, string]>
+  flexPlayerName: string | null
+}
+
 type ScheduledGame = {
   id: string
   date: string
@@ -95,6 +101,57 @@ type NavigatorWithWakeLock = Navigator & {
 }
 
 type WakeStatus = 'off' | 'active' | 'unsupported' | 'unavailable'
+
+function parseTextLineup(text: string): { lineup: ParsedTextLineup; error: null } | { lineup: null; error: string } {
+  const rows = text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean)
+  let goalieName = ''
+  const skaterRows: Array<{ names: string[] }> = []
+
+  for (const [index, row] of rows.entries()) {
+    const goalieMatch = row.match(/^(?:G|Goalie)\s*:\s*(.+)$/i)
+    if (goalieMatch) {
+      if (goalieName) return { lineup: null, error: 'Include only one goalie line.' }
+      goalieName = goalieMatch[1].trim()
+      continue
+    }
+
+    if (/^(?:G|Goalie)\s*:/i.test(row)) {
+      return { lineup: null, error: 'Enter a goalie name after G:.' }
+    }
+
+    const names = row.split('/').map((name) => name.trim())
+    if (names.length > 2 || names.some((name) => !name)) {
+      return { lineup: null, error: `Check line ${index + 1}: use one name or two names separated by /.` }
+    }
+    skaterRows.push({ names })
+  }
+
+  if (!goalieName) return { lineup: null, error: 'Add a goalie line, for example: G: Jacob-Lee.' }
+
+  const flexRows = skaterRows.filter((row) => row.names.length === 1)
+  if (flexRows.length > 1 || (flexRows.length === 1 && skaterRows[skaterRows.length - 1] !== flexRows[0])) {
+    return { lineup: null, error: 'Use pairs for each line; if one skater is unpaired, put that name last.' }
+  }
+
+  const skaterNames = skaterRows.flatMap((row) => row.names)
+  if (skaterNames.length < PLAYERS_PER_SHIFT) {
+    return { lineup: null, error: `Enter at least ${PLAYERS_PER_SHIFT} skaters.` }
+  }
+
+  const allNames = [goalieName, ...skaterNames].map((name) => name.toLocaleLowerCase())
+  if (new Set(allNames).size !== allNames.length) {
+    return { lineup: null, error: 'Each skater and the goalie must have a unique name.' }
+  }
+
+  return {
+    lineup: {
+      goalieName,
+      pairs: skaterRows.filter((row) => row.names.length === 2).map((row) => [row.names[0], row.names[1]]),
+      flexPlayerName: flexRows[0]?.names[0] ?? null,
+    },
+    error: null,
+  }
+}
 
 function createPlayers(count = DEFAULT_SKATER_COUNT): Player[] {
   return Array.from({ length: count }, (_, index) => ({
@@ -543,6 +600,21 @@ function unescapeCalendarText(value: string): string {
   return value.replace(/\\[nN]/g, ' ').replace(/\\([,;\\])/g, '$1').trim()
 }
 
+function scheduleDateKey(date: string): string {
+  const value = date.trim()
+  const timedDate = value.match(/^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2})(?::\d{2}(?:\.\d+)?)?$/)
+  return timedDate?.[1] ?? value
+}
+
+function sameScheduledGame(
+  first: Pick<ScheduledGame, 'title' | 'date'>,
+  second: Pick<ScheduledGame, 'title' | 'date'>,
+): boolean {
+  const normalizeTitle = (title: string) => title.trim().replace(/\s+/g, ' ').toLocaleLowerCase()
+  return normalizeTitle(first.title) === normalizeTitle(second.title)
+    && scheduleDateKey(first.date) === scheduleDateKey(second.date)
+}
+
 function formatGameDate(value: string): string {
   const date = new Date(value.length === 10 ? `${value}T12:00:00` : value)
   return Number.isNaN(date.getTime())
@@ -983,6 +1055,9 @@ function App() {
   const [manualPairingOpen, setManualPairingOpen] = useState(false)
   const [manualPairingIds, setManualPairingIds] = useState<Record<number, number>>({})
   const [copyStatus, setCopyStatus] = useState<'idle' | 'copied' | 'error'>('idle')
+  const [lineupImportOpen, setLineupImportOpen] = useState(false)
+  const [lineupImportText, setLineupImportText] = useState('')
+  const [lineupImportMessage, setLineupImportMessage] = useState('')
   const [calendarMessage, setCalendarMessage] = useState('')
   const [calendarUrl, setCalendarUrl] = useState('')
   const [isImportingCalendar, setIsImportingCalendar] = useState(false)
@@ -1257,6 +1332,89 @@ function App() {
     setGame((current) => ({ ...current, goalieName: value }))
   }
 
+  function importTextLineup(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const parsed = parseTextLineup(lineupImportText)
+    if (!parsed.lineup) {
+      setLineupImportMessage(parsed.error)
+      return
+    }
+
+    const { goalieName, pairs: pairNames, flexPlayerName } = parsed.lineup
+    const orderedNames = [...pairNames.flat(), ...(flexPlayerName ? [flexPlayerName] : [])]
+    const reservedIds = new Set<number>()
+    const activeGame = scheduledGames.find((scheduledGame) => scheduledGame.id === activeGameId)
+    for (const lineup of [
+      ...(activeGame?.lineups ?? []),
+      ...(activeGame?.playedLineup ? [activeGame.playedLineup] : []),
+    ]) {
+      for (const pair of lineup.pairs) {
+        reservedIds.add(pair.playerAId)
+        reservedIds.add(pair.playerBId)
+      }
+      for (const playerId of lineup.flexPlayerIds) reservedIds.add(playerId)
+      for (const playerId of Object.keys(lineup.playerNames ?? {})) {
+        const numericId = Number(playerId)
+        if (Number.isInteger(numericId) && numericId > 0) reservedIds.add(numericId)
+      }
+    }
+
+    const playerIdsByName = new Map(game.players
+      .filter((player) => player.name.trim())
+      .map((player) => [player.name.trim().toLocaleLowerCase(), player.id]))
+    const usedIds = new Set<number>()
+    let nextPlayerId = Math.max(0, ...game.players.map((player) => player.id), ...reservedIds) + 1
+    const players = orderedNames.map((name) => {
+      const existingId = playerIdsByName.get(name.toLocaleLowerCase())
+      let id = existingId !== undefined && !usedIds.has(existingId)
+        ? existingId
+        : game.players.find((player) => !reservedIds.has(player.id) && !usedIds.has(player.id))?.id
+      if (id === undefined) {
+        id = nextPlayerId
+        nextPlayerId += 1
+      }
+      usedIds.add(id)
+      return { id, name }
+    })
+    const pairs = pairNames.map((_, index) => ({
+      id: index + 1,
+      playerAId: players[index * 2].id,
+      playerBId: players[index * 2 + 1].id,
+    }))
+    const flexPlayerIds = flexPlayerName
+      ? [players[players.length - 1].id]
+      : []
+
+    if (activeGameId) {
+      const lineupId = activeGame?.selectedLineupId ?? createId('lineup')
+      const lineup: LineupOption = {
+        id: lineupId,
+        pairs,
+        flexPlayerIds,
+        goalieName,
+        playerNames: Object.fromEntries(players.map((player) => [String(player.id), player.name])),
+      }
+      setScheduledGames((currentGames) => currentGames.map((scheduledGame) => {
+        if (scheduledGame.id !== activeGameId) return scheduledGame
+        const lineups = scheduledGame.lineups.some((option) => option.id === lineupId)
+          ? scheduledGame.lineups.map((option) => option.id === lineupId ? lineup : option)
+          : [...scheduledGame.lineups, lineup]
+        return {
+          ...scheduledGame,
+          players,
+          goalieName,
+          lineups,
+          selectedLineupId: lineupId,
+        }
+      }))
+    }
+    setGame((current) => ({ ...current, players, goalieName, pairs, flexPlayerIds, shift: 1 }))
+    setEditingRoster(false)
+    setLineupImportOpen(false)
+    setLineupImportText('')
+    setLineupImportMessage('Lineup imported and saved for this game.')
+  }
+
   function addSkater() {
     setGame((current) => {
       const playerId = Math.max(0, ...current.players.map((player) => player.id)) + 1
@@ -1410,6 +1568,9 @@ function App() {
   }
 
   function chooseLineup(scheduledGame: ScheduledGame, lineup: LineupOption) {
+    const lineupPlayers = lineup.playerNames
+      ? Object.entries(lineup.playerNames).map(([id, name]) => ({ id: Number(id), name }))
+      : scheduledGame.players.map((player) => ({ ...player }))
     setActiveGameId(scheduledGame.id)
     setView('bench')
     setScheduledGames((currentGames) => currentGames.map((item) =>
@@ -1417,8 +1578,8 @@ function App() {
     ))
     setGame((current) => ({
       ...current,
-      players: scheduledGame.players.map((player) => ({ ...player })),
-      goalieName: scheduledGame.goalieName || lineup.goalieName,
+      players: lineupPlayers,
+      goalieName: lineup.goalieName || scheduledGame.goalieName,
       pairs: lineup.pairs.map((pair) => ({ ...pair })),
       flexPlayerIds: [...lineup.flexPlayerIds],
       shift: 1,
@@ -1595,7 +1756,18 @@ function App() {
       return
     }
     const roster = getLastGameRoster()
-    const imported = gameEvents.map((event) => ({
+    const knownEvents: Array<Pick<ScheduledGame, 'title' | 'date'>> = [...scheduledGames]
+    const newEvents: typeof gameEvents = []
+    let matchingCount = 0
+    for (const event of gameEvents) {
+      if (knownEvents.some((game) => sameScheduledGame(event, game))) {
+        matchingCount += 1
+        continue
+      }
+      newEvents.push(event)
+      knownEvents.push(event)
+    }
+    const imported = newEvents.map((event) => ({
       id: createId('game'),
       date: event.date,
       title: event.title,
@@ -1613,11 +1785,17 @@ function App() {
       playedPeriodPlayerNames: null,
       playedGoalieName: null,
     }))
-    setScheduledGames((currentGames) =>
-      [...currentGames, ...imported].sort((a, b) => a.date.localeCompare(b.date)),
-    )
+    setScheduledGames((currentGames) => {
+      const newGames = imported.filter((game) =>
+        !currentGames.some((existing) => sameScheduledGame(game, existing)),
+      )
+      return [...currentGames, ...newGames].sort((a, b) => a.date.localeCompare(b.date))
+    })
     setCalendarMessage(
-      `Imported ${imported.length} game${imported.length === 1 ? '' : 's'}.`
+      `${imported.length
+        ? `Imported ${imported.length} new game${imported.length === 1 ? '' : 's'}.`
+        : 'No new games imported.'}`
+      + (matchingCount ? ` Kept ${matchingCount} matching existing game${matchingCount === 1 ? '' : 's'}.` : '')
       + (practiceCount ? ` Skipped ${practiceCount} practice event${practiceCount === 1 ? '' : 's'}.` : ''),
     )
   }
@@ -2187,14 +2365,27 @@ function App() {
             </div>
             <div className="roster-heading-actions">
               {!isFullIce && (
-                <button
-                  className="copy-button"
-                  type="button"
-                  onClick={copyLineup}
-                  disabled={game.players.length === 0}
-                >
-                  {copyStatus === 'copied' ? 'Copied' : copyStatus === 'error' ? 'Copy failed' : 'Copy lineup'}
-                </button>
+                <>
+                  <button
+                    className="copy-button"
+                    type="button"
+                    onClick={copyLineup}
+                    disabled={game.players.length === 0}
+                  >
+                    {copyStatus === 'copied' ? 'Copied' : copyStatus === 'error' ? 'Copy failed' : 'Copy lineup'}
+                  </button>
+                  <button
+                    className="copy-button"
+                    type="button"
+                    onClick={() => {
+                      setEditingRoster(false)
+                      setLineupImportOpen(true)
+                      setLineupImportMessage('')
+                    }}
+                  >
+                    Import text
+                  </button>
+                </>
               )}
               <button
                 className="edit-button"
@@ -2210,6 +2401,40 @@ function App() {
               </button>
             </div>
           </div>
+
+          {lineupImportOpen && !isFullIce && (
+            <form className="lineup-text-import" onSubmit={importTextLineup}>
+              <h3>Import text lineup</h3>
+              <p>Enter <strong>G: goalie name</strong>, then one pair per line using <strong>Skater / Skater</strong>. A single unpaired skater can go last.</p>
+              <label htmlFor="lineup-text-input">Lineup text</label>
+              <textarea
+                id="lineup-text-input"
+                value={lineupImportText}
+                onChange={(event) => {
+                  setLineupImportText(event.target.value)
+                  setLineupImportMessage('')
+                }}
+                placeholder={'G: Jacob-Lee\nHarper / Maverick\nHarrison / Henry'}
+                rows={7}
+                autoFocus
+              />
+              {lineupImportMessage && <p className="lineup-import-message" role="alert">{lineupImportMessage}</p>}
+              <div className="lineup-import-actions">
+                <button className="shuffle-button" type="submit">Import lineup</button>
+                <button
+                  className="edit-button"
+                  type="button"
+                  onClick={() => {
+                    setLineupImportOpen(false)
+                    setLineupImportMessage('')
+                  }}
+                >Cancel</button>
+              </div>
+            </form>
+          )}
+          {!lineupImportOpen && lineupImportMessage && (
+            <p className="lineup-import-message" role="status">{lineupImportMessage}</p>
+          )}
 
           {editingRoster ? (
             <div className="roster-editor">
@@ -2426,7 +2651,7 @@ function App() {
             </form>
             <div className="calendar-import">
               <h2>Import calendar</h2>
-              <p>Import games from an .ics file or calendar URL. Practices, skills, and pre-season ice are skipped; existing games are kept.</p>
+              <p>Import games from an .ics file or calendar URL. Practices, skills, and pre-season ice are skipped. Matching opponent, date, and time keeps the existing game and its saved data.</p>
               <form className="calendar-url-form" onSubmit={(event) => void importCalendarUrl(event)}>
                 <label htmlFor="calendar-url">ICS calendar URL</label>
                 <input
